@@ -1,5 +1,30 @@
+import json
+
+def make_ws_payload(message_type: str, content: str):
+    """
+    Wraps any server message in JSON safely.
+    message_type: 'echo', 'summary', 'error', etc.
+    content: the string message
+    """
+    return json.dumps({
+        "type": message_type,
+        "content": content
+    })
+
+
+import tiktoken
+
+
+try:
+    enc = tiktoken.encoding_for_model("gpt-4o-mini")
+except Exception:
+    enc = tiktoken.get_encoding("cl100k_base")
+
+session_summaries = {}  # stores list of summaries per session
+
 import os
 import json
+from pydoc import text
 import re
 from dotenv import load_dotenv
 from pathlib import Path
@@ -26,6 +51,11 @@ pp = pprint.PrettyPrinter(indent=2)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+TESTING_MODE = False
+
+
+
+
 
 # ------------------- APP CONFIG -------------------
 
@@ -40,6 +70,40 @@ app.add_middleware(
 )
 
 API_KEY = os.getenv("CHAT_API_KEY")
+# -------------------- TOKEN UTILS --------------------
+import tiktoken
+
+# Choose a tokenizer that always works (gpt-4o-mini or cl100k_base)
+try:
+    enc = tiktoken.encoding_for_model("gpt-4o-mini")
+except Exception:
+    enc = tiktoken.get_encoding("cl100k_base")
+
+def approx_token_count(text):
+    if text is None:
+        return 0
+    if not isinstance(text, str):
+        try:
+            text = str(text)
+        except:
+            return 0
+    try:
+        return len(enc.encode(text))
+    except:
+        return len(text.split())
+
+
+
+# ================== MODEL CONTEXT LIMITS ====================
+# Full context = 256k → Safe limit = 75% → 192k for summarization
+MODEL_CONTEXT_LIMITS = {
+    "kimi-k2-instruct-0905": 256000,   # 256k tokens
+    "gpt-oss-20b": 200000,
+    "deepseek-v3p1-terminus": 80000,
+}
+
+# ------------------- SESSION CODE -------------------
+
 
 
 
@@ -75,11 +139,54 @@ def init_db():
                 FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id)
             )
         ''')
-        
         c.execute('CREATE INDEX IF NOT EXISTS idx_session_time ON agent_messages(session_id, created_at)')
+        c.execute('''
+    CREATE TABLE IF NOT EXISTS agent_summaries (
+        session_id TEXT NOT NULL,
+        block_num INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (session_id, block_num)
+    )
+''')
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS agent_token_counter (
+                    session_id TEXT PRIMARY KEY,
+                    tokens INTEGER NOT NULL DEFAULT 0,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS agent_cumulative (
+                session_id TEXT PRIMARY KEY,
+                summary TEXT NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+
+
+    
+        
+        
+        
         conn.commit()
     
     logger.info("✅ Database initialized with clean schema")
+async def summarize_messages(messages, active_agent, model_key):
+    """
+    Summarizes a list of messages via your model.
+    """
+    combined_text = " ".join([m['content'] for m in messages])
+    if not combined_text:
+        return ""
+    summary_prompt = f"📝Summarize the following conversation briefly and concisely while preserving meaning::\n{combined_text}"
+    summary = await generate_block_summary(
+        [{"role": "user", "content": summary_prompt}],
+        active_agent,
+        model_key
+    )
+    return summary
 
 
 def generate_session_id() -> str:
@@ -88,7 +195,6 @@ def generate_session_id() -> str:
 
 
 def ensure_session_exists(session_id: str):
-    """Ensure session exists in database"""
     with sqlite3.connect(DB_PATH) as conn:
         c = conn.cursor()
         c.execute("""
@@ -96,6 +202,7 @@ def ensure_session_exists(session_id: str):
             VALUES (?, datetime('now'), datetime('now'))
         """, (session_id,))
         conn.commit()
+
 init_db()
 
 def clean_message_content(content: str) -> str:
@@ -208,6 +315,98 @@ def get_chat_messages(session_id: str):
         
         logger.info(f"✅ Loaded {len(messages)} messages for {session_id}")
         return messages
+def save_summary(session_id: str, block_num: int, summary: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO agent_summaries (session_id, block_num, summary, created_at)
+            VALUES (?, ?, ?, datetime('now'))
+        """, (session_id, block_num, summary))
+        conn.commit()
+
+
+
+def load_cumulative_summary(session_id: str) -> str:
+    with sqlite3.connect(DB_PATH) as conn:
+        c = conn.cursor()
+        c.execute("""
+            SELECT summary FROM agent_cumulative WHERE session_id = ?
+        """, (session_id,))
+        row = c.fetchone()
+        return row[0] if row else ""
+
+
+
+def load_summaries(session_id: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        c = conn.cursor()
+        c.execute("""
+            SELECT block_num, summary FROM agent_summaries
+            WHERE session_id = ?
+            ORDER BY block_num ASC
+        """, (session_id,))
+        return {row[0]: row[1] for row in c.fetchall()}
+def load_token_count(session_id: str) -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        c = conn.cursor()
+        c.execute("SELECT tokens FROM agent_token_counter WHERE session_id=?", (session_id,))
+        row = c.fetchone()
+        return row[0] if row else 0
+
+
+def save_token_count(session_id: str, count: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO agent_token_counter (session_id, tokens, updated_at)
+            VALUES (?, ?, datetime('now'))
+        """, (session_id, count))
+        conn.commit()
+
+async def generate_block_summary(messages, active_agent, session_model_key):
+    """
+    Generate summary using SAME LLM for fewer tokens + consistent recall.
+    """
+    if not messages:
+        return ""
+
+    # Build text for LLM to summarize
+    text = "\n".join([f"{m['role']}: {m['content']}" for m in messages])
+
+    cfg = agent_module.get_model_config(session_model_key)
+
+    # Call the same LLM to generate an optimized block-summary
+    res = await Runner.run(
+            active_agent,
+            (
+                "You are compressing a block of chat history into an exact, faithful summary to be used as memory.\n"
+                "Your rules:\n"
+                "1. Do NOT add new information.\n"
+                "2. Do NOT invent religious content, translations, tafsir, context, or meanings.\n"
+                "3. Preserve every USER intent and every ASSISTANT reply meaningfully.\n"
+                "4. Preserve early prompts — NEVER drop them.\n"
+                "5. Remove filler words but keep the meaning EXACT.\n"
+                "6. The goal is: If someone reads ONLY this summary, they can reconstruct the original conversation correctly.\n"
+                "7. Make the summary extremely brief — compress aggressively without removing meaning.\n"
+                "8. Aim for 1/4 length of the original block.\n"
+                "Here is the block of messages to summarize:\n\n"
+                f"{text}\n\n"
+                "Return a concise but complete block summary that contains ALL user requests and ALL assistant answers."
+            ),
+            run_config=cfg
+        )
+
+
+    # Print summary in console for debugging
+    summary = res.final_output.strip()
+    print("\n================ SUMMARY GENERATED ================\n")
+    print(summary)
+    print("\n===================================================\n")
+    logger.info("📌 BLOCK SUMMARY GENERATED:\n" + summary)
+
+    return summary
+
+
 
 
 def get_all_sessions_from_db():
@@ -374,29 +573,263 @@ def _map_name_to_agent(name: Optional[str]):
     except Exception:
         pass
     return None
+async def build_cumulative_summary(session_id, active_agent, model_key):
+    summaries = session_summaries.get(session_id, [])
+    if len(summaries) <= 1:
+        return summaries[0] if summaries else ""
+
+    text = "\n".join(summaries)
+    merged = await summarize_messages(
+        [{"role": "user", "content": text}],
+        active_agent,
+        model_key
+    )
+    return merged
+import json
+from fastapi import WebSocket, WebSocketDisconnect
+import uuid
+
+MAX_TOKENS = 200  # token limit
+
+
+async def handle_user_messages(websocket: WebSocket, current_session, current_agent_name, session_model_key):
+    """
+    Handles session-init, cumulative summary, and token counting safely.
+    """
+    context_summary = ""
+    current_tokens = 0
+    cumulative_summary = ""
+    message_buffer = []
+
+    while True:
+        try:
+            raw_data = await websocket.receive_text()
+            data = json.loads(raw_data)
+        except WebSocketDisconnect:
+            logger.info(f"Client disconnected: {session_id}")
+            break
+        except Exception as e:
+            logger.error(f"Error parsing websocket data: {e}")
+            continue
+
+        # ===== SESSION INIT =====
+        if data.get("type") == "session-init":
+            requested_session_id = data.get("session_id", "").strip()
+
+            if not requested_session_id or requested_session_id == "new":
+                session_id = str(uuid.uuid4())
+                ensure_session_exists(session_id)
+                logger.info(f"New session created: {session_id}")
+            else:
+                session_id = requested_session_id
+                ensure_session_exists(session_id)
+                logger.info(f"Session resumed: {session_id}")
+
+            current_session.clear()
+            current_session.extend(session_summaries[session_id])
+
+            # Send ack to frontend
+            try:
+                await websocket.send_json({
+                    "type": "session_id",
+                    "status": "acknowledged",
+                    "session_id": session_id,
+                    "current_agent": current_agent_name,
+                    "current_model": session_model_key
+                })
+            except WebSocketDisconnect:
+                logger.info(f"Client disconnected before receiving session ack: {session_id}")
+
+            continue  # ✅ valid here
+
+
+        # ===== NORMAL MESSAGE HANDLING =====
+        user_message = data.get("content", "").strip()
+        if not user_message:
+            continue
+
+        # store, buffer, summarize...
+
+        # Store user message
+        current_session.append({"role": "user", "content": user_message})
+
+        # Token buffering
+        tokens_in_message = len(user_message.split())
+        current_tokens += tokens_in_message
+        message_buffer.append(user_message)
+
+        # Generate cumulative summary
+        if current_tokens >= MAX_TOKENS:
+            combined_text = " ".join(message_buffer)
+            cumulative_summary += f" {combined_text[:MAX_TOKENS]}…"
+            message_buffer = []
+            current_tokens = 0
+
+            # Store assistant summary
+            current_session.append({"role": "assistant", "content": cumulative_summary.strip()})
+
+            # Send summary safely
+            try:
+                await websocket.send_text(make_ws_payload("summary", cumulative_summary.strip()))
+
+            except WebSocketDisconnect:
+                logger.info("Client disconnected before receiving summary")
+                break
+
+        # Optional echo back to client
+        try:
+            await websocket.send_text(make_ws_payload("echo", f"Server received: {user_message}"))
+
+        except WebSocketDisconnect:
+            logger.info("Client disconnected before receiving response")
+            break
+
+# helpers.py (or same file, above websocket)
+import uuid
+
+MAX_TOKENS = 200  # your token limit
+
+def process_user_message(user_message: str, current_session: list, message_buffer: list, cumulative_summary: str):
+    """
+    Processes a user message:
+    - Adds to session
+    - Updates buffer and cumulative summary
+    Returns:
+        - updated message_buffer
+        - updated cumulative_summary
+        - summary_to_send (str or None)
+    """
+    if not user_message:
+        return message_buffer, cumulative_summary, None
+
+    # Store user message
+    current_session.append({"role": "user", "content": user_message})
+
+    # Add to buffer
+    message_buffer.append(user_message)
+    total_tokens = sum(len(m.split()) for m in message_buffer)
+
+    summary_to_send = None
+    if total_tokens >= MAX_TOKENS:
+        combined_text = " ".join(message_buffer)
+        cumulative_summary += f" {combined_text[:MAX_TOKENS]}…"
+        message_buffer = []
+        # Store assistant summary
+        current_session.append({"role": "assistant", "content": cumulative_summary.strip()})
+        summary_to_send = cumulative_summary.strip()
+
+    return message_buffer, cumulative_summary, summary_to_send
+
+
+def handle_session_init(requested_session_id: str, current_session: list, session_summaries: dict):
+    """
+    Handles creating or resuming a session.
+    Returns: session_id, updated current_session
+    """
+    if not requested_session_id or requested_session_id.lower() == "new":
+        session_id = str(uuid.uuid4())
+        if session_id not in session_summaries:
+            session_summaries[session_id] = []
+    else:
+        session_id = requested_session_id
+        if session_id not in session_summaries:
+            session_summaries[session_id] = []
+
+    # Update current session reference
+    current_session.clear()
+    current_session.extend(session_summaries[session_id])
+
+    return session_id, current_session
+def ensure_session_exists(session_id: str):
+    if session_id not in session_summaries:
+        session_summaries[session_id] = []
+
 
 @app.websocket("/ws/chat")
 async def websocket_chat(websocket: WebSocket):
+
+     # ===== SESSION START =====
+    # Get session_id from query params or headers
+    # safe initialization
+    import uuid
+    session_model_key = "gpt-oss-20b"
+
+    current_agent_name = "QuranTadabburAgent"  # string name
+    active_agent = agent_module.AGENTS[current_agent_name]  # ✅ actual Agent instance
+
+    # normalized name for any internal usage
+    current_agent_normalized = "".join(c for c in current_agent_name.lower() if c.isalnum())
+    current_session = []
+
+
+    session_id = websocket.headers.get("session-id") or websocket.query_params.get("session_id")
+    if not session_id:
+        import uuid
+        session_id = str(uuid.uuid4())  # generate new session_id if none provided
+
+    # Initialize session in global dictionary
+    ensure_session_exists(session_id)
+    current_session = session_summaries[session_id]
+    session_data = {"context_summary": "", "message_buffer": []}
+
+    MAX_TOKENS = 200
+    current_tokens = 0
+    cumulative_summary = ""
+    message_buffer = []
+    last_saved_message = {}
+        # 🔥 ensure output variables ALWAYS exist
+    final_output = ""
+    cleaned_output = ""
+
+    # ===== SESSION END =====
+
     await websocket.accept()
-    logger.info("WebSocket connected successfully")
+    session_data = {
+    "context_summary": "",  # cumulative summary of all previous blocks
+    "message_buffer": [],   # current block buffer
+    "token_count": 0,       # count tokens in current block
+    "block_num": 0          # track block number for summary
+     }      
+    logger.info(f"WebSocket connected successfully. Session ID: {session_id}")
 
-    # print(f"Data {data}")
-
-    # ====== SESSION CODE START ======
-
-    current_session = None
-    session_id = None
-
-    # ========== SESSION END  ======
-
-    session_model_key: str = "gpt-oss-20b"
-    active_agent = agent_module.agent
-    active_config = getattr(agent_module, "config", None)
-    current_agent_name = getattr(active_agent, "name", "QuranTadabburAgent")
-    current_agent_normalized = _normalize_name(current_agent_name)
-
+    
 
     try:
+        async def summarize_block(text, active_agent_name, model_key):
+            if not text.strip():
+                return ""
+
+            # Get the actual Agent instance from the registry
+            agent = agent_module.AGENTS.get(active_agent_name)
+            if agent is None:
+                raise ValueError(f"Unknown agent: {active_agent_name}")
+
+            prompt = (
+                "Summarize the following conversation. Compress it but keep the meaning. "
+                "Write the summary as ONE short, clear paragraph. "
+                "Include BOTH what the user asked AND what the assistant replied. "
+                "When discussing any surah, ayah, or Islamic topic, do NOT only mention the name—"
+                "also summarize the meaning, including any relevant points related to Qur'an, tafsir, "
+                "tadabbur, authentic hadith, or explanations mentioned in the conversation. "
+                "Keep the summary very short, neutral, and clear. "
+                "Do NOT use bullet points, lists, or headings. "
+                "Only produce one flowing paragraph:\n\n"
+                f"{text}\n\n"
+                "Provide the summary now."
+            )
+
+            cfg = agent_module.get_model_config(model_key)
+
+            # ✅ Runner.run now receives the actual Agent instance
+            result = await Runner.run(
+                agent,
+                prompt,
+                run_config=cfg
+            )
+
+            return result.final_output.strip()
+
+
         while True:
             raw_data = await websocket.receive_text()
             data = json.loads(raw_data)
@@ -410,8 +843,16 @@ async def websocket_chat(websocket: WebSocket):
                 if not requested_session_id or requested_session_id == "new":
                     # Create brand new session
                     session_id = generate_session_id()
-                    ensure_session_exists(session_id)
-                    logger.info(f"New session created: {session_id}")
+                    session_id, current_session = handle_session_init(requested_session_id, current_session, session_summaries)
+                    logger.info(f"Session started/resumed: {session_id}")
+                    await websocket.send_json({
+                        "type": "session_id",
+                        "status": "acknowledged",
+                        "session_id": session_id,
+                        "current_agent": current_agent_name,
+                        "current_model": session_model_key
+                    })
+                    continue
                 else:
                     # Resume existing session
                     session_id = requested_session_id
@@ -428,6 +869,27 @@ async def websocket_chat(websocket: WebSocket):
                 })
 
                 continue  
+            
+            # For normal messages
+            user_message = data.get("content", "")
+            message_buffer, cumulative_summary, summary_to_send = process_user_message(
+                user_message, current_session, message_buffer, cumulative_summary
+            )
+
+            if summary_to_send:
+                try:
+                    await websocket.send_text(f"Summary so far: {summary_to_send}")
+                except WebSocketDisconnect:
+                    logger.info(f"Client disconnected before receiving summary: {session_id}")
+                    break
+
+            # Optional echo
+            try:
+                await websocket.send_text(make_ws_payload("echo", f"Server received: {user_message}"))
+
+            except WebSocketDisconnect:
+                logger.info(f"Client disconnected before receiving response: {session_id}")
+                break
 
             if data.get("type") == "session_id":
                 # check if frontend sent empty session_id (new chat request)
@@ -508,8 +970,89 @@ async def websocket_chat(websocket: WebSocket):
                     
                     #  VALIDATE: Check for role errors
                     for msg in messages:
-                        if msg['role'] not in ['user', 'assistant']:
-                            logger.error(f"❌ Invalid role detected: {msg['role']}")
+                            role = msg.get("role", "user")
+                            content = msg.get("content", "").strip()
+                            if not content:
+                                continue
+
+                            # Initialize session tracking
+                            if session_id not in last_saved_message:
+                                last_saved_message[session_id] = {"user": "", "assistant": ""}
+
+                            if role == "user":
+                                if content != last_saved_message[session_id]["user"]:
+                                    save_message_to_db(session_id, "user", content)
+                                    last_saved_message[session_id]["user"] = content
+                                    logger.info(f"💾 User message saved: '{content[:50]}...'")
+                                else:
+                                    logger.info("⚠️ Duplicate user message skipped")
+
+                                # Add to token buffer
+                                if cleaned_output not in last_saved_message[session_id].get("assistant", ""):
+                                      current_tokens += approx_token_count(cleaned_output)
+
+
+                            elif role == "assistant":
+                                if content != last_saved_message[session_id]["assistant"]:
+                                    save_message_to_db(session_id, "assistant", content)
+                                    last_saved_message[session_id]["assistant"] = content
+                                    logger.info(f"💾 Assistant message saved: '{content[:50]}...'")
+                                    # Add to session buffer for summarization
+                            if session_id not in session_summaries:
+                                ensure_session_exists(session_id)
+
+                            session_data = session_summaries[session_id]
+                            if "message_buffer" not in session_data:
+                                session_data["message_buffer"] = []
+                            if "token_count" not in session_data:
+                                session_data["token_count"] = 0
+                            if "context_summary" not in session_data:
+                                session_data["context_summary"] = ""  # cumulative summary
+
+                            # Append assistant message
+                            session_data["message_buffer"].append(f"assistant: {content}")
+                            session_data["token_count"] += approx_token_count(content)
+
+                            print(f"[TOKENS] Buffer now has {session_data['token_count']} tokens")
+
+                            # If buffer reached summary limit
+                            if session_data["token_count"] >= MAX_TOKENS:
+                                print("\n====================")
+                                print("🔄 BLOCK SUMMARY TRIGGERED")
+                                print("====================\n")
+
+                                raw_block = "\n".join(
+                                    f"{m['role']}: {m['content']}" 
+                                    for m in session_data["message_buffer"]
+                                    if isinstance(m, dict) and "role" in m and "content" in m
+                                )
+
+                                block_summary = await summarize_block(raw_block, active_agent, session_model_key)
+
+                                print("📦 Block Summary:")
+                                print(block_summary)
+                                print("\n")
+
+                                # Merge cumulative summary
+                                if session_data["context_summary"]:
+                                    merged = session_data["context_summary"] + "\n" + block_summary
+                                    cumulative = await summarize_block(merged, current_agent_name, session_model_key)
+                                else:
+                                    cumulative = block_summary
+
+                                session_data["context_summary"] = cumulative
+                                print("🧠 Cumulative Summary:")
+                                print(cumulative)
+                                print("\n--------------------\n")
+
+                                # Reset buffer
+                                session_data["message_buffer"] = []
+                                session_data["token_count"] = 0
+                                print("🔁 Buffer reset to 0 tokens.\n")
+
+
+
+                                    
                     
                     # switch to this session
                     session_id = requested_session_id
@@ -534,7 +1077,7 @@ async def websocket_chat(websocket: WebSocket):
                 continue
 
             if data.get("type") == "message":
-                if not current_session:
+                if not session_id:
                     await websocket.send_json({
                         "type": "error",
                         "message": "Session not initialized!"
@@ -603,21 +1146,95 @@ async def websocket_chat(websocket: WebSocket):
 
             # === MAIN CHAT MESSAGE ===
             messages = data.get("messages", [])
-            if messages:
-                latest_message = messages[-1]["content"]
+            if not messages:
+                continue
 
-                if latest_message.strip() and session_id:
+            latest_message = messages[-1]["content"].strip()
+            if not latest_message:
+                continue
 
-                    latest_role = messages[-1].get("role", "user")
+            # Initialize tracking if session not in last_saved_message
+            
+            if session_id not in last_saved_message:
+                last_saved_message[session_id] = {}
 
-                    if latest_role == 'user':
-                        cleaned_content = clean_message_content(latest_message.strip())
-                        if cleaned_content:
-                            save_message_to_db(session_id, "user", cleaned_content)
-                            logger.info(f"💾 User message saved: '{cleaned_content[:30]}...'")
-                        
-                else:
-                    logger.warning(f"⚠️ Skipping non-user message from frontend: {latest_role}")
+            # Compare with last user message in session
+            last_user_msg = last_saved_message[session_id].get("user", "")
+
+            # Only skip exact duplicates
+            MAX_BUFFER_TOKENS = 500  # or whatever limit you want
+
+            if latest_message != last_user_msg:
+                # Save to DB
+                save_message_to_db(session_id, "user", latest_message)
+                session_data["message_buffer"].append({
+                    "role": "user",
+                    "content": latest_message
+                })
+
+                session_data["token_count"] += approx_token_count(latest_message)
+
+                print(f"[TOKENS] Buffer now has {session_data['token_count']} tokens")
+
+                if session_data["token_count"] >= MAX_BUFFER_TOKENS:
+                    # Prepare raw block
+                    raw_block = "\n".join(
+                        f"{m['role']}: {m['content']}" 
+                        for m in session_data["message_buffer"]
+                        if isinstance(m, dict) and "role" in m and "content" in m
+                    )
+
+                    # Generate block summary
+                    block_summary = await summarize_block(
+                        raw_block,
+                        active_agent_name=current_agent_name,
+                        model_key=session_model_key
+                    )
+
+                    print("\n====================")
+                    print("🔄 BLOCK SUMMARY TRIGGERED")
+                    print("====================\n")
+                    print("📦 Block Summary:")
+                    print(block_summary)
+                    print("\n")
+
+                    # Merge with cumulative summary
+                    if session_data["context_summary"]:
+                        merged = session_data["context_summary"] + "\n" + block_summary
+                        cumulative = await summarize_block(merged, current_agent_name, session_model_key)
+                    else:
+                        cumulative = block_summary
+
+                    session_data["context_summary"] = cumulative
+                    print("🧠 Cumulative Summary:")
+                    print(cumulative)
+                    print("\n--------------------\n")
+
+                    # Reset buffer
+                    session_data["message_buffer"] = []
+                    session_data["token_count"] = 0
+                    print("🔁 Buffer reset to 0 tokens.\n")
+
+
+                last_saved_message[session_id]["user"] = latest_message
+                logger.info(f"💾 User message saved: '{latest_message[:50]}...'")
+
+                # Append to message buffer
+                
+
+                # Update token count
+               
+
+                # 🔔 Send live token update to frontend
+                await websocket.send_json({
+                    "type": "token_update",
+                    "tokens": current_tokens,
+                    "limit": MAX_TOKENS
+                })
+            else:
+                logger.info("⚠️ Duplicate user message skipped")
+
+               
 
 
                 # if latest_message.strip() and session_id:
@@ -642,8 +1259,7 @@ async def websocket_chat(websocket: WebSocket):
                 except:
                     await websocket.send_json({"type": "chat_title", "title": "Quranic Reflection"})
               
-            else:
-                latest_message = ""
+            pass
 
             logger.info(f"[{current_agent_name}] Session: {session_id} | Message: {latest_message[:50]} ...")
 
@@ -653,122 +1269,236 @@ async def websocket_chat(websocket: WebSocket):
             conversation = "\n".join([f"{m['role']}: {m['content']}" for m in messages])
             logger.info(f"[{current_agent_name}] Processing with model: {session_model_key}")
 
-            try:
-                dynamic_config = agent_module.get_model_config(session_model_key)
-                base_config = getattr(active_agent, "config", None) or agent_module.config
-                if base_config and hasattr(base_config, "model_settings"):
-                    dynamic_config.model_settings = base_config.model_settings
 
-                # Show initial thinking
-                # await websocket.send_json({
-                #     "type": "loading_message",
-                #     "content": "Thinking deeply about your question..."
-                # })
+            dynamic_config = agent_module.get_model_config(session_model_key)
+            base_config = getattr(active_agent, "config", None) or agent_module.config
+            if base_config and hasattr(base_config, "model_settings"):
+                dynamic_config.model_settings = base_config.model_settings
 
-                run_result = Runner.run_streamed(
+            # Show initial thinking
+            # await websocket.send_json({
+            #     "type": "loading_message",
+            #     "content": "Thinking deeply about your question..."
+            # })
+            # === PATCH: BLOCK-BASED SUMMARY SYSTEM (REWRITTEN) ===
+            # === PATCH: BLOCK-BASED SUMMARY SYSTEM (COMMENTED IN DETAIL) ===
+            context_summary = session_data.get("context_summary", "")
+            
+
+            # ==========================
+            # TOKEN-BASED SUMMARIZATION
+            # ==========================
+
+            
+
+
+
+            # ===== BUILD CONVERSATION SENT TO MODEL =====
+
+
+            cumulative_summary = await build_cumulative_summary(
+                    session_id,
                     active_agent,
-                    conversation,
-                    run_config=dynamic_config,
-                    session= None
+                    session_model_key
                 )
 
-                final_text = ""  # Will collect all visible text
+            conversation = ""
 
-                async for event in run_result.stream_events():
+            # Add cumulative summary ONLY to backend prompt — never to frontend.
+            if cumulative_summary:
+                conversation += f"Previous context summary:\n{cumulative_summary}\n\n"
+            session_data["message_buffer"].append({
+                    "role": "user",
+                    "content": latest_message
+                })
+            # Ensure cleaned_output is defined
+            if 'cleaned_output' not in locals():
+                cleaned_output = final_output.strip() if final_output else ""
 
-                    # # === LLM TOKEN STREAMING ====
-                    if event.type == "raw_response_event":
-                        delta = getattr(event.data, "delta", None) or getattr(event.data, "text", None)
-                        if delta and delta.strip():
-                            # Block raw tool call JSON
-                            if not (delta.strip().startswith("{") and ("name" in delta or "arguments" in delta)):
-                                # await websocket.send_json({
-                                #     "type": "assistance_response_chunk",
-                                #     "content": delta
-                                # })
-                               
-                                final_text += delta
-                        continue
+            session_data["message_buffer"].append({
+                    "role": "assistant",
+                    "content": cleaned_output
+                })
 
-                    # === AGENT HAND-OFF ===
-                    elif event.type == "agent_updated_stream_event":
-                        new_name = None
-                        try:
-                            obj = getattr(event, "new_agent", None)
-                            new_name = getattr(obj, "name", None) if obj else getattr(event.data, "new_agent_name", None)
-                        except:
-                            pass
-                        if new_name and _normalize_name(new_name) != current_agent_normalized:
-                            mapped = _map_name_to_agent(new_name)
-                            if mapped:
-                                active_agent = mapped
-                                active_config = getattr(mapped, "config", active_config)
-                                current_agent_name = getattr(mapped, "name", new_name)
-                            else:
-                                current_agent_name = new_name
-                            current_agent_normalized = _normalize_name(current_agent_name)
 
-                            await websocket.send_json({
-                                "type": "loading_message",
-                                "content": f"Handing to expert..**"
-                            })
-                        continue
+            conversation = ""
+            for m in session_data["message_buffer"]:
+                if isinstance(m, dict) and "role" in m and "content" in m:
+                    conversation += f"{m['role']}: {m['content']}\n"
+                else:
+                    # Optional: skip or log invalid entries
+                    print("Skipping invalid message:", m)
 
-                    # === TOOL CALL & OUTPUT ===
-                    elif event.type == "run_item_stream_event":
-                        item = event.item
-                        itype = getattr(item, "type", None)
 
-                    elif event.type == "tool_call_item":
+
+            logger.info("🧠 Final conversation sent to model:")
+            logger.info(conversation)
+            conversation = ""
+
+            # Add cumulative summary if exists
+            if cumulative_summary:
+                conversation += f"Previous context summary:\n{cumulative_summary}\n\n"
+
+            # Convert session message buffer into dialogue text
+            for m in session_data["message_buffer"]:
+                conversation += f"{m['role']}: {m['content']}\n"
+
+            logger.info("🧠 Final conversation sent to model:")
+            logger.info(conversation)
+
+
+            run_result = Runner.run_streamed(
+                active_agent,
+                conversation,
+                run_config=dynamic_config,
+                session=None
+            )
+
+            final_text = ""
+            async for event in run_result.stream_events():
+
+                # # === LLM TOKEN STREAMING ====
+                if event.type == "raw_response_event":
+                    delta = getattr(event.data, "delta", None) or getattr(event.data, "text", None)
+                    if delta and delta.strip():
+                        # Block raw tool call JSON
+                        if not (delta.strip().startswith("{") and ("name" in delta or "arguments" in delta)):
+                            # await websocket.send_json({
+                            #     "type": "assistance_response_chunk",
+                            #     "content": delta
+                            # })
+                            
+                            final_text += delta
+                    continue
+
+                # === AGENT HAND-OFF ===
+                elif event.type == "agent_updated_stream_event":
+                    new_name = None
+                    try:
+                        obj = getattr(event, "new_agent", None)
+                        new_name = getattr(obj, "name", None) if obj else getattr(event.data, "new_agent_name", None)
+                    except:
+                        pass
+                    if new_name and _normalize_name(new_name) != current_agent_normalized:
+                        mapped = _map_name_to_agent(new_name)
+                        if mapped:
+                            active_agent = mapped
+                            active_config = getattr(mapped, "config", active_config)
+                            current_agent_name = getattr(mapped, "name", new_name)
+                        else:
+                            current_agent_name = new_name
+                        current_agent_normalized = _normalize_name(current_agent_name)
+
                         await websocket.send_json({
                             "type": "loading_message",
-                            "content": "Searching authentic Quranic sources..."
+                            "content": f"Handing to expert..**"
                         })
+                    continue
 
-                    elif event.type == "tool_call_output_item":
-                        output = getattr(event.item, "output", "")
-                        if isinstance(output, str) and output.strip():
-                            await websocket.send_json({
-                                "type": "assistance_response_chunk",
-                                "content": output
-                            })
+                # === TOOL CALL & OUTPUT ===
+                elif event.type == "run_item_stream_event":
+                    item = event.item
+                    itype = getattr(item, "type", None)
 
-                    elif event.type == "message_output_item":
-                        try:
-                            text = ItemHelpers.text_message_output(event.item)
-                        except:
-                            text = str(event.item)
-                        if text and text.strip():
-                            await websocket.send_json({
-                                "type": "assistance_response_chunk",
-                                "content": text
-                            })
-                        
-
-                final_output = (
-                    getattr(run_result, "final_output", None) or
-                    getattr(run_result, "output_text", None) or
-                    getattr(run_result, "assistance_response", None) or
-                    ""
-                )
-                if final_output and isinstance(final_output, str) and final_output.strip():
-                    if session_id:
-                        cleaned_output = clean_message_content(final_output.strip())
-                        if cleaned_output:
-                            # BAS ITNA — SIRF EK LINE!
-                            save_message_to_db(session_id, "assistant", cleaned_output)
-                            logger.info(f"Assistant response saved: '{cleaned_output[:50]}...'")
-
+                elif event.type == "tool_call_item":
                     await websocket.send_json({
-                        "type": "assistance_response",
-                        "content": final_output.strip(),
-                        "final": True
+                        "type": "loading_message",
+                        "content": "Searching authentic Quranic sources..."
                     })
 
-                await websocket.send_json({"type": "streaming_end"})
-                await websocket.send_json({"type": "run_complete"}) 
+                elif event.type == "tool_call_output_item":
+                    output = getattr(event.item, "output", "")
+                    if isinstance(output, str) and output.strip():
+                        await websocket.send_json({
+                            "type": "assistance_response_chunk",
+                            "content": output
+                        })
 
-            except InputGuardrailTripwireTriggered as e:
+                elif event.type == "message_output_item":
+                    try:
+                        text = ItemHelpers.text_message_output(event.item)
+                    except:
+                        text = str(event.item)
+                    if text and text.strip():
+                        await websocket.send_json({
+                            "type": "assistance_response_chunk",
+                            "content": text
+                        })
+                    
+
+            final_output = (
+                getattr(run_result, "final_output", None) or
+                getattr(run_result, "output_text", None) or
+                getattr(run_result, "assistance_response", None) or
+                ""
+            )
+            if final_output and isinstance(final_output, str) and final_output.strip():
+                if session_id:
+                    cleaned_output = clean_message_content(final_output.strip())
+                    if cleaned_output not in last_saved_message[session_id].get("assistant", ""):
+                        current_tokens += approx_token_count(cleaned_output)
+                    cleaned_output = clean_message_content(final_output.strip())
+
+                    # ⭐ INSERT YOUR SUMMARIZATION BLOCK HERE
+                    content = cleaned_output
+
+                    # Append new assistant message
+                    session_data["message_buffer"].append({"role": "assistant", "content": content})
+                    session_data["token_count"] += approx_token_count(content)
+
+                    print(f"[TOKENS] Buffer now has {session_data['token_count']} tokens")
+
+                    # If buffer reached the block summary limit
+                    if session_data["token_count"] >= MAX_TOKENS:
+                        print("\n====================")
+                        print("🔄 BLOCK SUMMARY TRIGGERED")
+                        print("====================\n")
+
+                        # Combine buffer messages into raw text
+                        raw_block = "\n".join(
+                            m["content"] for m in session_data["message_buffer"]
+                            if isinstance(m, dict) and "content" in m
+                        )
+
+                        # Summarize current block
+                        block_summary = await summarize_block(raw_block, current_agent_name, session_model_key)
+                        print("📦 Block Summary:")
+                        print(block_summary, "\n")
+
+                        # Merge with existing cumulative summary
+                        if session_data["context_summary"]:
+                            merged = session_data["context_summary"] + "\n" + block_summary
+                            cumulative = await summarize_block(merged, current_agent_name, session_model_key)
+                        else:
+                            cumulative = block_summary
+
+                        session_data["context_summary"] = cumulative
+                        print("🧠 Cumulative Summary:")
+                        print(cumulative, "\n--------------------\n")
+
+                        # Reset buffer and token count for next block
+                        session_data["message_buffer"] = []
+                        session_data["token_count"] = 0
+                        print("🔁 Buffer and token count reset to 0 for next block.\n")
+
+                    # ⭐ END OF INSERTED BLOCK
+
+                    # Continue original code
+                    
+                save_message_to_db(session_id, "assistant", cleaned_output)
+
+
+                await websocket.send_json({
+                    "type": "assistance_response",
+                    "content": final_output.strip(),
+                    "final": True
+                })
+                last_saved_message[session_id]["assistant"] = cleaned_output
+
+            await websocket.send_json({"type": "streaming_end"})
+            await websocket.send_json({"type": "run_complete"}) 
+
+    except InputGuardrailTripwireTriggered as e:
                             msg = getattr(e.guardrail_result, "output_info", None)
 
                             # If guardrail didn't provide a message → use fallback agent
@@ -810,7 +1540,7 @@ async def websocket_chat(websocket: WebSocket):
                             await websocket.send_json({"type": "streaming_end"})
                             await websocket.send_json({"type": "run_complete"})
 
-            except OutputGuardrailTripwireTriggered as e:
+    except OutputGuardrailTripwireTriggered as e:
                 msg = getattr(e.guardrail_result, "output_info",
                               "Sorry, I can only respond within the context of the Quran and authentic Islamic sources.")
                 if msg and msg.strip() and session_id:
@@ -824,11 +1554,10 @@ async def websocket_chat(websocket: WebSocket):
                 await websocket.send_json({"type": "streaming_end"})
                 await websocket.send_json({"type": "run_complete"})
 
-            except WebSocketDisconnect:
+    except WebSocketDisconnect:
                 logger.info("Client disconnected")
-                break
-
-            except Exception as e:
+    
+    except Exception as e:
                 logger.exception("Streaming error")
                 await websocket.send_json({"type": "assistance_response", "content": "Sorry, something went wrong."})
                 await websocket.send_json({"type": "streaming_end"})

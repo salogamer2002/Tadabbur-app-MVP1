@@ -730,3 +730,6 @@ agent = Agent(
         )
     ],
 )
+AGENTS = {
+    "QuranTadabburAgent": agent
+}
