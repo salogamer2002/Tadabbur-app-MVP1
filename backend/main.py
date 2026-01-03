@@ -32,9 +32,25 @@ load_dotenv()
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel
 from typing import List, Optional
-
+from tools.audio_playback import (
+    play_quran_audio,
+    parse_quran_audio_request,
+    get_available_reciters,
+    InvalidSurahError,
+    InvalidAyahError,
+    QuranAPIError
+)
+from tools.verse_reader import (
+    fetch_quran_verse,
+    parse_verse_request,
+    get_verse_range,
+    InvalidSurahError,
+    InvalidAyahError,
+    QuranVerseAPIError
+)
 from agents import Runner
 from agents import Agent, InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered, SQLiteSession
 import agent as agent_module
@@ -43,6 +59,21 @@ import sqlite3
 import logging
 import secrets
 from agents import ItemHelpers
+from api import (
+    auth_router,
+    notif_router,
+    bookmark_router,
+    profile_router,
+    feedback_router,
+    
+)
+from reflection_api import reflection_router
+from reset_password_api import password_reset_router
+from quran_api import quran_router , parah_router, story_router
+from reset_password_api import password_reset_router
+from reflection_api import reflection_router
+from database import init_db_pool, close_db_pool, create_tables
+from fastapi.security import HTTPBearer
 # =========== Title Agent ============
 from title_agent import title_agent
 
@@ -59,7 +90,31 @@ TESTING_MODE = False
 
 # ------------------- APP CONFIG -------------------
 
-app = FastAPI(title="Tadabbur Agent API")
+app = FastAPI(title="Tadabbur Agent API",
+              description= "Backend API for Quranic Tadabbur Agent Application",
+              version="1.0.0")
+
+def custom_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+    openapi_schema = get_openapi(
+        title="Tadabbur Agent API",
+        version="1.0.0",
+        description="Backend API for Quranic Tadabbur Agent Application",
+        routes=app.routes,
+    )
+    openapi_schema["components"]["securitySchemes"] = {
+        "bearerAuth": {
+            "type": "http",
+            "scheme": "bearer",
+            "bearerFormat": "JWT"
+        }
+    }
+    openapi_schema["security"] = [{"bearerAuth": []}]
+    app.openapi_schema = openapi_schema
+    return app.openapi_schema
+app.openapi = custom_openapi
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -69,6 +124,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+<<<<<<< HEAD
 API_KEY = os.getenv("CHAT_API_KEY")
 # -------------------- TOKEN UTILS --------------------
 import tiktoken
@@ -104,7 +160,35 @@ MODEL_CONTEXT_LIMITS = {
 
 # ------------------- SESSION CODE -------------------
 
+=======
+>>>>>>> 310f9a88994a3f7b268a1fda3fb46fdbefd95add
 
+@app.on_event("startup")
+async def startup_event():
+    """Initialize database pool on startup"""
+    await init_db_pool()
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Close database pool on shutdown"""
+    await close_db_pool()
+
+
+# ================= Routes =================
+app.include_router(auth_router)
+app.include_router(password_reset_router)
+app.include_router(notif_router)
+app.include_router(bookmark_router)
+app.include_router(profile_router)
+app.include_router(feedback_router)
+app.include_router(quran_router)
+app.include_router(parah_router)
+app.include_router(story_router)
+app.include_router(reflection_router)
+
+
+
+API_KEY = os.getenv("CHAT_API_KEY")
 
 
 # ------------------- SESSION CODE -------------------
@@ -835,6 +919,125 @@ async def websocket_chat(websocket: WebSocket):
             data = json.loads(raw_data)
             print(f"received: {data}")
 
+            if data.get("type") == "audio_request":
+                surah = data.get("surah")
+                ayah = data.get("ayah")
+                reciter = data.get("reciter", "alafasy")
+                
+                logger.info(f"🎵 Audio request: Surah {surah}, Ayah {ayah}, Reciter: {reciter}")
+                
+                try:
+                    # Call the main function
+                    audio_result = await play_quran_audio(
+                        surah=surah,
+                        ayah=ayah,
+                        reciter=reciter
+                    )
+                    
+                    if audio_result.get("success"):
+                        # Send success response
+                        await websocket.send_json({
+                            "type": "audio_response",
+                            "status": "success",
+                            "data": audio_result
+                        })
+                        logger.info("✅ Audio data sent successfully")
+                    else:
+                        # Send error response
+                        error_msg = audio_result.get("error", "Failed to fetch audio")
+                        await websocket.send_json({
+                            "type": "audio_response",
+                            "status": "error",
+                            "message": error_msg
+                        })
+                        logger.error(f"❌ Audio fetch failed: {error_msg}")
+                
+                except (InvalidSurahError, InvalidAyahError) as e:
+                    # Validation errors
+                    await websocket.send_json({
+                        "type": "audio_response",
+                        "status": "error",
+                        "message": str(e)
+                    })
+                    logger.warning(f"⚠️ Validation error: {e}")
+                
+                except QuranAPIError as e:
+                    # API errors
+                    await websocket.send_json({
+                        "type": "audio_response",
+                        "status": "error",
+                        "message": f"API error: {str(e)}"
+                    })
+                    logger.error(f"❌ API error: {e}")
+                
+                except Exception as e:
+                    # Unexpected errors
+                    logger.exception("Unexpected audio error")
+                    await websocket.send_json({
+                        "type": "audio_response",
+                        "status": "error",
+                        "message": "An unexpected error occurred"
+                    })
+                
+                continue
+            
+
+            # ============ Verse Reading =============
+
+            if data.get("type") == "verse_request":
+                surah = data.get("surah")
+                ayah = data.get("ayah")
+                include_audio = data.get("include_audio", False)
+                
+                logger.info(f"📖 Verse request: Surah {surah}, Ayah {ayah}, Audio: {include_audio}")
+                
+                try:
+                    verse_result = await fetch_quran_verse(
+                        surah=surah, 
+                        ayah=ayah,
+                        include_audio=include_audio
+                    )
+                    
+                    if verse_result.get("success"):
+                        await websocket.send_json({
+                            "type": "verse_response",
+                            "status": "success",
+                            "data": verse_result
+                        })
+                        logger.info(f"✅ Verse data sent: {surah}:{ayah}")
+                    else:
+                        await websocket.send_json({
+                            "type": "verse_response",
+                            "status": "error",
+                            "message": "Failed to fetch verse"
+                        })
+                
+                except (InvalidSurahError, InvalidAyahError) as e:
+                    await websocket.send_json({
+                        "type": "verse_response",
+                        "status": "error",
+                        "message": str(e)
+                    })
+                    logger.warning(f"⚠️ Validation error: {e}")
+                
+                except QuranVerseAPIError as e:
+                    await websocket.send_json({
+                        "type": "verse_response",
+                        "status": "error",
+                        "message": f"API error: {str(e)}"
+                    })
+                    logger.error(f"❌ API error: {e}")
+                
+                except Exception as e:
+                    logger.exception("Unexpected verse error")
+                    await websocket.send_json({
+                        "type": "verse_response",
+                        "status": "error",
+                        "message": "An unexpected error occurred"
+                    })
+                
+                continue
+            
             # ========== SESsION CODE START ==========
             # SESSION INIT 
             if data.get("type") == "session-init":
@@ -922,6 +1125,66 @@ async def websocket_chat(websocket: WebSocket):
 
                 continue
             # Handle CHAT HISTORY request
+
+            if data.get("type") in ["like", "dislike", "report_content"]:
+                feedback_type = data["type"]                    # "like" / "dislike" / "report_content"
+                index = data.get("index")
+                sess_id = data.get("session_id") or session_id  # Use provided session_id or current session_id
+
+                # Validation
+                if not sess_id:
+                    await websocket.send_json({"type": "error", "message": "session_id missing"})
+                    continue
+                if not isinstance(index, int) or index < 0:
+                    await websocket.send_json({"type": "error", "message": "invalid index"})
+                    continue
+
+                # Save to PostgreSQL (Supabase)
+                try:
+                    conn = await asyncpg.connect(os.getenv("DATABASE_URL"))
+                    await conn.execute(
+                        """
+                        INSERT INTO content_feedback (session_id, item_index, feedback_type)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (session_id, item_index, feedback_type) DO NOTHING
+                        """,
+                        sess_id, index, feedback_type
+                    )
+                    await conn.close()
+
+                    # Success response
+                    await websocket.send_json({
+                        "type": "feedback_ack",
+                        "status": "success",
+                        "action": feedback_type,
+                        "index": index
+                    })
+
+                    # Optional: 10+ reports pe alert
+                    if feedback_type == "report_content":
+                        conn = await asyncpg.connect(os.getenv("DATABASE_URL"))
+                        reports = await conn.fetchval(
+                            "SELECT COUNT(*) FROM content_feedback WHERE item_index = $1 AND feedback_type = 'report_content'",
+                            index
+                        )
+                        await conn.close()
+                        if reports and reports > 10:
+                            await websocket.send_json({
+                                "type": "content_reported",
+                                "index": index,
+                                "reports": reports
+                            })
+
+                except Exception as e:
+                    logger.error(f"Feedback save failed: {e}")
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "feedback save failed"
+                    })
+
+                continue  
+
+
 
             if data.get("type") == "chat_history":
                 try:
@@ -1103,7 +1366,7 @@ async def websocket_chat(websocket: WebSocket):
                         "type": "model-selection",
                         "status": "acknowledged",
                         "model": requested_model,
-                        "display_name": model_info["name"]
+                        "display_name": model_info["name"] 
                     })
                     await websocket.send_json({
                         "type": "loading_message",
@@ -1149,9 +1412,99 @@ async def websocket_chat(websocket: WebSocket):
             if not messages:
                 continue
 
+<<<<<<< HEAD
             latest_message = messages[-1]["content"].strip()
             if not latest_message:
                 continue
+=======
+                if latest_message.strip():
+                    latest_message_lower = latest_message.lower()
+                    
+                    # Enhanced audio keyword detection
+                    audio_keywords = [
+                        "listen", "play", "recite", "audio", "hear",
+                         "recitation", "tilawat"
+                    ]
+                    
+                    is_audio_request = any(
+                        keyword in latest_message_lower 
+                        for keyword in audio_keywords
+                    )
+                    
+                    if is_audio_request:
+                        logger.info(f"🎵 Audio keyword detected: '{latest_message[:50]}'")
+                        
+                        # Try to parse the request
+                        parsed = parse_quran_audio_request(latest_message)
+                        
+                        if parsed:
+                            logger.info(f"✅ Parsed request: {parsed}")
+                            
+                            # Send parsed data to frontend
+                            await websocket.send_json({
+                                "type": "open_audio_dialog",
+                                "parsed_request": parsed,
+                                "original_message": latest_message,
+                                "available_reciters": get_available_reciters()
+                            })
+                            
+                            logger.info("⏭️ Audio dialog triggered, skipping normal chat")
+                            continue
+                        else:
+                            # Could not parse, open dialog with defaults
+                            logger.warning("⚠️ Could not parse audio request, using defaults")
+                            await websocket.send_json({
+                                "type": "open_audio_dialog",
+                                "parsed_request": {"surah": 1, "ayah": None},
+                                "original_message": latest_message,
+                                "available_reciters": get_available_reciters(),
+                                "note": "Please specify surah and ayah number"
+                            })
+                            continue
+                
+                if latest_message.strip():
+                    latest_message_lower = latest_message.lower()
+                    
+                    # Verse keyword detection
+                    verse_keywords = [
+                        "verse", "ayah", "read verse", "show verse",
+                        "display verse", "surah", "reading verse"
+                    ]
+                    
+                    is_verse_request = any(
+                        keyword in latest_message_lower 
+                        for keyword in verse_keywords
+                    )
+                    
+                    if is_verse_request:
+                        logger.info(f"📖 Verse keyword detected: '{latest_message[:50]}'")
+                        
+                        parsed = parse_verse_request(latest_message)
+                        
+                        if parsed:
+                            logger.info(f"✅ Parsed verse request: {parsed}")
+                            
+                            await websocket.send_json({
+                                "type": "open_verse_dialog",
+                                "parsed_request": parsed,
+                                "original_message": latest_message
+                            })
+                            
+                            logger.info("⏭️ Verse dialog triggered")
+                            continue
+                        else:
+                            logger.warning("⚠️ Could not parse verse request")
+                            await websocket.send_json({
+                                "type": "open_verse_dialog",
+                                "parsed_request": {"surah": 1, "ayah": 1},
+                                "original_message": latest_message,
+                                "note": "Please specify surah and ayah number"
+                            })
+                            continue
+
+
+                if latest_message.strip() and session_id:
+>>>>>>> 310f9a88994a3f7b268a1fda3fb46fdbefd95add
 
             # Initialize tracking if session not in last_saved_message
             
@@ -1275,6 +1628,7 @@ async def websocket_chat(websocket: WebSocket):
             if base_config and hasattr(base_config, "model_settings"):
                 dynamic_config.model_settings = base_config.model_settings
 
+<<<<<<< HEAD
             # Show initial thinking
             # await websocket.send_json({
             #     "type": "loading_message",
@@ -1298,6 +1652,10 @@ async def websocket_chat(websocket: WebSocket):
 
             cumulative_summary = await build_cumulative_summary(
                     session_id,
+=======
+                print("Conversation", conversation)
+                run_result = Runner.run_streamed(
+>>>>>>> 310f9a88994a3f7b268a1fda3fb46fdbefd95add
                     active_agent,
                     session_model_key
                 )

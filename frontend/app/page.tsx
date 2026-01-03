@@ -7,6 +7,7 @@ import rehypeRaw from "rehype-raw";
 import { ReactNode, useContext, useEffect, useRef, useState } from "react";
 import ChatProvider from "./providers/chatbot/ChatProvider";
 import DownArrow from "../icons/arrow-down-head.svg";
+
 import {
   motion,
   easeInOut,
@@ -18,6 +19,8 @@ import { ModelList } from "@/static/data";
 import BottomOptions from "./components/chatbot/UI/BottomOptions";
 import ExtraOptions from "./components/chatbot/UI/ExtraOptions";
 import PromptSuggestion from "../icons/prompt_suggestion.svg";
+import QuranAudioDialog from "./components/chatbot/UI/AudioDialogBox";
+import QuranVerseDialog from "./components/chatbot/UI/QuranVerseDialog";
 import { defaultPrompts } from "@/static/data";
 import ModelBox from "./components/chatbot/UI/ModelBox";
 import Controls from "./components/chatbot/UI/Controls";
@@ -59,9 +62,23 @@ export default function ChatPage() {
   const [streamingMessageIndex, setStreamingMessageIndex] = useState<
     number | null
   >(null);
+
+  const [showAudioDialog, setShowAudioDialog] = useState(false);
+  const [audioRequest, setAudioRequest] = useState<any>(null);
+
+  const [showQuranVerseDialog, setShowQuranVerseDialog] = useState(false);
+  const [verseRequest, setVerseRequest] = useState<any>(null);
+
+  const [showQuranPlayer, setShowQuranPlayer] = useState(false);
   const [chatHistory, setChatHistory] = useState<ChatRecord[] | null>(null);
   const messageScrollFlag = useRef<boolean | null>(false);
   const controls = useAnimationControls();
+
+  function preprocessContent(content: string) {
+    if (!content) return "";
+    // handles both colons (:) and periods (.)
+    return content.replace(/(\.|:)\s+(\d+\.)/g, "$1\n\n\n$2");
+  }
 
   function chunkText(text: string, size = 4) {
     const words = text.split(/\s+/);
@@ -99,11 +116,33 @@ export default function ChatPage() {
 
     wsRef.current.onmessage = (event) => {
       const data = JSON.parse(event.data);
-
       console.log("Data from websocket", event.data);
 
       const type = data.type;
       switch (type) {
+        case "open_audio_dialog":
+          // This is triggered when user asks to listen to Quran
+          setAudioRequest({
+            parsed_request: data.parsed_request,
+            original_message: data.original_message,
+            available_reciters: data.available_reciters,
+            note: data.note || null,
+          });
+          setShowAudioDialog(true);
+          break;
+
+        case "open_verse_dialog":
+          setVerseRequest({
+            parsed_request: data.parsed_request,
+            original_message: data.original_message,
+            note: data.note || null,
+          });
+          setShowQuranVerseDialog(true);
+          break;
+
+        case "audio_response":
+          break;
+
         case "session_id":
           const session_id = data.session_id;
           const isNew = session_id != sessionID;
@@ -307,6 +346,34 @@ export default function ChatPage() {
         <div className="w-full h-full flex flex-col items-center overflow-y-auto">
           <div className="absolute top-0 p-2 w-full">
             <Controls wsRef={wsRef} />
+
+            {audioRequest && (
+              <QuranAudioDialog
+                isOpen={showAudioDialog}
+                onClose={() => {
+                  setShowAudioDialog(false);
+                  setAudioRequest(null);
+                }}
+                parsedRequest={audioRequest.parsed_request}
+                originalMessage={audioRequest.original_message}
+                availableReciters={audioRequest.available_reciters || []}
+                wsRef={wsRef}
+              />
+            )}
+
+            {verseRequest && (
+              <QuranVerseDialog
+                isOpen={showQuranVerseDialog}
+                onClose={() => {
+                  setShowQuranVerseDialog(false);
+                  setVerseRequest(null);
+                }}
+                parsedRequest={verseRequest.parsed_request}
+                originalMessage={verseRequest.original_message}
+                wsRef={wsRef}
+                note={verseRequest.note}
+              />
+            )}
           </div>
           <div
             className={`w-full ${
@@ -463,6 +530,98 @@ export default function ChatPage() {
                             <ReactMarkdown
                               remarkPlugins={[remarkGfm]}
                               rehypePlugins={[rehypeRaw]}
+                              components={{
+                                // HEADERS
+                                h1: ({ node, ...props }) => (
+                                  <h1
+                                    className="text-3xl font-bold"
+                                    {...props}
+                                  />
+                                ),
+                                h2: ({ node, ...props }) => (
+                                  <h2
+                                    className="text-2xl font-semibold"
+                                    {...props}
+                                  />
+                                ),
+                                h3: ({ node, ...props }) => (
+                                  <h3
+                                    className="text-xl font-semibold"
+                                    {...props}
+                                  />
+                                ),
+
+                                // PARAGRAPH
+                                p: ({ node, ...props }) => (
+                                  <p
+                                    className="leading-7 my-2 text-gray-800"
+                                    {...props}
+                                  />
+                                ),
+
+                                // STRONG ( **bold** )
+                                strong: ({ node, ...props }) => (
+                                  <strong
+                                    className="font-bold text-black"
+                                    {...props}
+                                  />
+                                ),
+
+                                // EMPHASIS ( *italic* )
+                                em: ({ node, ...props }) => (
+                                  <em
+                                    className="italic text-gray-700"
+                                    {...props}
+                                  />
+                                ),
+
+                                // LINE BREAK
+                                br: ({ node, ...props }) => <br />,
+
+                                // LINKS
+                                a: ({ node, ...props }) => (
+                                  <a
+                                    className="text-blue-600 underline"
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    {...props}
+                                  />
+                                ),
+
+                                // LISTS
+                                ul: ({ node, ...props }) => (
+                                  <ul className="list-disc pl-6" {...props} />
+                                ),
+                                ol: ({ node, ...props }) => (
+                                  <ol
+                                    className="list-decimal pl-6"
+                                    {...props}
+                                  />
+                                ),
+                                li: ({ node, ...props }) => (
+                                  <li className="my-1" {...props} />
+                                ),
+                                blockquote: ({ node, ...props }) => (
+                                  <blockquote
+                                    className="border-l-4 border-gray-400 pl-4 italic my-3"
+                                    {...props}
+                                  />
+                                ),
+
+                                // HORIZONTAL RULE
+                                hr: () => (
+                                  <hr className="my-4 border-gray-300" />
+                                ),
+
+                                // IMAGES
+                                img: ({ node, ...props }) => (
+                                  <img
+                                    className="rounded-md my-2"
+                                    alt=""
+                                    {...props}
+                                  />
+                                ),
+                              }}
                             >
                               {message.content}
                             </ReactMarkdown>
